@@ -3,6 +3,7 @@ import Operation from "../metadata/operation.js";
 import Package, { TypeNotFoundError } from "../metadata/package.js";
 import { StructPath } from "../metadata/struct.js";
 import { Properties } from "./content.js";
+import { parseContentType } from "./contentType.js";
 import { HTTPRequest, Part, StreamMultipartMixedChunks } from "./http.js";
 import { UnknownRpcError } from "./error.js";
 import { GenericProperties, Struct } from "./struct.js";
@@ -11,38 +12,6 @@ const builtinMeta = BuiltinMeta();
 
 function newHttpErrorException(err: Struct): Error {
     return new Error(err.message + " " + err.code);
-}
-
-const contentTypeFormat = "+json"
-
-interface ParsedContentType {
-    /** The media type with the `+json` suffix and any params stripped. */
-    mediaType: string;
-    /** Lower-cased media-type parameters keyed by name (e.g. `kind`). */
-    params: Record<string, string>;
-}
-
-/**
- * parseContentType splits a Content-Type into its media type (with the
- * `+json` suffix stripped) and its lower-cased media-type parameters, e.g.
- * `application/spec.ns.mod.type+json; kind=error` →
- * `{ mediaType: "application/spec.ns.mod.type", params: { kind: "error" } }`.
- * The envelope's `kind` param is authoritative for whether a response is an error.
- */
-const parseContentType = (contentType: string): ParsedContentType => {
-    const [base = "", ...rawParams] = contentType.split(";");
-    const idx = base.indexOf(contentTypeFormat);
-    const mediaType = (idx === -1 ? base : base.substring(0, idx)).trim();
-    const params: Record<string, string> = {};
-    for (const param of rawParams) {
-        const eq = param.indexOf("=");
-        if (eq === -1) {
-            continue;
-        }
-        const key = param.slice(0, eq).trim().toLowerCase();
-        params[key] = param.slice(eq + 1).trim().replace(/['"]/g, "").toLowerCase();
-    }
-    return { mediaType, params };
 }
 
 function multirequireBuildFromJSON(pk: Package, mediaType: StructPath, json: Properties): Struct | Error {
@@ -57,8 +26,7 @@ function multirequireBuildFromJSON(pk: Package, mediaType: StructPath, json: Pro
 }
 
 export async function parseHTTPResult(pkg: Package, contentType: string, parseBody: () => Promise<any>): Promise<Struct> {
-    const { mediaType: cleanType, params } = parseContentType(contentType);
-    const isError = params.kind === "error";
+    const { mediaType: cleanType, isError } = parseContentType(contentType);
     const outputJSON = await parseBody() as Properties;
     const mediaType = StructPath.fromString(cleanType);
     let responseStruct: Struct | Error;
@@ -209,6 +177,14 @@ export default class Client {
             await outputCallback(result);
         };
         try {
+            const contentType = res.headers.get("Content-Type") || "";
+            const { type } = parseContentType(contentType);
+            if (type !== "stream") {
+                if (type === "struct") {
+                    await parseHTTPResult(operation.resource.package, contentType, async () => await res.json());
+                }
+                throw new Error(`stream expected, got ${contentType || "no content type"} with status ${res.status}`);
+            }
             await StreamMultipartMixedChunks(res, partCallback);
         } finally {
             // make sure we abort the request when done

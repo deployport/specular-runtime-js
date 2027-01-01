@@ -1,12 +1,14 @@
+import http from 'node:http';
 import test from 'tape';
 import { SpecularPackage, ResponseMeta, BodyMeta, BodyType, NotFoundProblem, NotFoundProblemMeta } from './generated-client/specular.js';
 import {
     Metadata,
 } from '../lib/index.js';
 import { StructPath } from '../lib/metadata/struct.js';
-import { defaultZeroTime } from '../lib/metadata/builtin.js';
+import { defaultZeroTime, Err } from '../lib/metadata/builtin.js';
 import { BlobToBase64, ParseOptionalBinary } from '../lib/runtime/builtin.js';
-import { parseHTTPResult } from '../lib/runtime/client.js';
+import Client, { parseHTTPResult } from '../lib/runtime/client.js';
+import { parseContentType } from '../lib/runtime/contentType.js';
 import { RpcError, UnknownRpcError } from '../lib/runtime/error.js';
 import { TypeNotFoundError } from '../lib/metadata/package.js';
 
@@ -622,5 +624,89 @@ test('A 2 MiB binary field serializes through its struct', async (t) => {
     const bytes = patternedBytes(2 * 1024 * 1024);
     const obj = await BodyMeta.serialize({ fileData: new Blob([bytes]) });
     t.equal(obj.fileData, Buffer.from(bytes).toString('base64'));
+    t.end();
+});
+
+const streamFrom = async (status, headers, body, onOutput = async () => { }) => {
+    const server = http.createServer((_, res) => {
+        res.writeHead(status, headers);
+        res.end(body);
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const operation = {
+        name: 'Watch',
+        input: { serialize: async () => ({}) },
+        resource: { packageUniqueName: 'Body', package: SpecularPackage() },
+    };
+    const client = new Client({ endpoint: `http://127.0.0.1:${server.address().port}` });
+    try {
+        await client.stream(operation, {}, onOutput);
+        return null;
+    } catch (e) {
+        return e;
+    } finally {
+        server.closeAllConnections();
+        server.close();
+    }
+};
+
+test('a refused stream throws the error of its plain response', async (t) => {
+    const problem = NotFoundProblemMeta.path.toString();
+    const cases = [
+        ['user-defined', 400, `${problem}+json; kind=error`, '{"message":"nope"}', NotFoundProblem, 'nope'],
+        ['unknown type', 429, 'application/spec.ns.mod.newerror+json; kind=error', '{"message":"slow down"}', UnknownRpcError, 'slow down'],
+        ['built-in', 404, 'application/spec.spec.proto.err+json; kind=error', '{"message":"operation not found","code":"OPERATION_NOT_FOUND"}', Err, 'operation not found'],
+    ];
+    for (const [name, status, contentType, body, type, message] of cases) {
+        const e = await streamFrom(status, { 'Content-Type': contentType }, body);
+        t.ok(e instanceof type, `${name}: ${e?.constructor?.name}`);
+        t.equal(e?.message, message, name);
+    }
+    t.end();
+});
+
+test('a response that is not a stream throws with its status', async (t) => {
+    const html = await streamFrom(503, { 'Content-Type': 'text/html' }, '<html></html>');
+    t.equal(html?.message, 'stream expected, got text/html with status 503');
+    const none = await streamFrom(200, {}, '');
+    t.equal(none?.message, 'stream expected, got no content type with status 200');
+    const output = await streamFrom(200, { 'Content-Type': `${ResponseMeta.path.toString()}+json` }, '{}');
+    t.ok(output?.message.startsWith('stream expected, got application/spec.'), output?.message);
+    t.end();
+});
+
+test('a proxy error page in JSON is not one of our structs', async (t) => {
+    const e = await streamFrom(502, { 'Content-Type': 'application/problem+json' }, '{}');
+    t.equal(e?.message, 'stream expected, got application/problem+json with status 502');
+    t.end();
+});
+
+test('parseContentType derives the type of the body', (t) => {
+    const cases = [
+        ['multipart/mixed; boundary=AbC', { type: 'stream', mediaType: 'multipart/mixed', isError: false, boundary: 'AbC' }],
+        ['Multipart/Mixed;Boundary="AbC";deferSpec=20220824', { type: 'stream', mediaType: 'Multipart/Mixed', isError: false, boundary: 'AbC' }],
+        ['application/spec.ns.mod.thing+json', { type: 'struct', mediaType: 'application/spec.ns.mod.thing', isError: false, boundary: undefined }],
+        ['application/spec.ns.mod.thing+JSON; Kind="Error"', { type: 'struct', mediaType: 'application/spec.ns.mod.thing', isError: true, boundary: undefined }],
+        ['application/json', { type: 'other', mediaType: 'application/json', isError: false, boundary: undefined }],
+        ['multipart/mixedup', { type: 'other', mediaType: 'multipart/mixedup', isError: false, boundary: undefined }],
+        [null, { type: 'other', mediaType: '', isError: false, boundary: undefined }],
+    ];
+    for (const [header, expected] of cases) {
+        t.deepEqual(parseContentType(header), expected, String(header));
+    }
+    t.end();
+});
+
+test('a stream still delivers its parts and then ends', async (t) => {
+    const part = (type) => `Content-Type: ${type}+json\r\n\r\n{}\n\r\n--Bb\r\n`;
+    let outputs = 0;
+    const e = await streamFrom(
+        200,
+        { 'Content-Type': 'multipart/mixed; boundary="Bb"; x=1' },
+        '--Bb\r\n' + part('application/spec.spec.proto.hb') + part(ResponseMeta.path.toString()),
+        async () => { outputs++; },
+    );
+    t.equal(e, null);
+    t.equal(outputs, 1);
     t.end();
 });

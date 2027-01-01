@@ -1,4 +1,5 @@
 import responseIterator from 'response-iterator';
+import { parseContentType } from './contentType.js';
 
 export type Part = {
     headers: Record<string, string>;
@@ -12,24 +13,10 @@ export type Part = {
  */
 type StreamCallback = (chunk: Part) => Promise<void>;
 
-const delimiter = "boundary=";
-
 const partHeaderBodySeparator = "\r\n\r\n";
 
 export async function StreamMultipartMixedChunks(httpResponse: any, callback: StreamCallback) {
-    const contentType = httpResponse.headers?.get("content-type");
-
-    // parse boundary value and ignore any subsequent name/value pairs after ;
-    // https://www.rfc-editor.org/rfc/rfc9110.html#name-parameters
-    // e.g. multipart/mixed;boundary="graphql";deferSpec=20220824
-    // if no boundary is specified, default to -
-    const boundaryVal = contentType?.includes(delimiter)
-        ? contentType
-            ?.substring(contentType?.indexOf(delimiter) + delimiter.length)
-            .replace(/['"]/g, "")
-            .replace(/;(.*)/gm, "")
-            .trim()
-        : "-";
+    const { boundary: boundaryVal = "-" } = parseContentType(httpResponse.headers?.get("content-type"));
     const boundary = `\r\n--${boundaryVal}`;
     const iterator = responseIterator(httpResponse);
     let buffer = "";
